@@ -6,8 +6,14 @@ import httpx
 import pytest
 import respx
 
-from nextdoorads_mcp.client import MAX_PAGE_SIZE, NextdoorAdsAPIError, NextdoorAdsClient
+from nextdoorads_mcp.client import (
+    MAX_PAGE_SIZE,
+    NextdoorAdsAPIError,
+    NextdoorAdsClient,
+    NextdoorAdsResponseError,
+)
 from nextdoorads_mcp.config import Settings
+from nextdoorads_mcp.constants import MAX_RETRIES
 from tests.conftest import TEST_BASE_URL, TEST_TOKEN
 
 
@@ -166,3 +172,130 @@ async def test_successful_csv_response_becomes_structured_json(settings: Setting
         "content": "campaign_id,clicks\ncampaign-1,7\n",
         "content_type": "text/csv",
     }
+
+
+@pytest.mark.parametrize("status", [429, 500, 501, 503, 504, 599])
+@pytest.mark.parametrize("path", ["/reporting/create", "/campaign/create", "/adgroup/create"])
+@respx.mock
+@pytest.mark.asyncio
+async def test_post_is_sent_once_with_the_production_retry_default(
+    settings: Settings, path: str, status: int
+) -> None:
+    delays: list[float] = []
+
+    async def record_sleep(delay: float) -> None:
+        delays.append(delay)
+
+    busy = httpx.Response(status, json={"message": "busy"}, headers={"Retry-After": "0"})
+    route = respx.post(f"{TEST_BASE_URL}{path}").mock(return_value=busy)
+    client = NextdoorAdsClient(settings, sleep=record_sleep)
+
+    with pytest.raises(NextdoorAdsAPIError) as caught:
+        await client.request("POST", path, json_body={"advertiser_id": "advertiser-1"})
+
+    assert MAX_RETRIES == 3
+    assert caught.value.status_code == status
+    assert route.call_count == 1
+    assert respx.calls.call_count == 1
+    assert delays == []
+
+
+@pytest.mark.parametrize("error", [httpx.ReadTimeout, httpx.ConnectError])
+@pytest.mark.parametrize("method", ["GET", "POST"])
+@respx.mock
+@pytest.mark.asyncio
+async def test_timeouts_and_connection_failures_are_never_retried(
+    settings: Settings, method: str, error: type[httpx.RequestError]
+) -> None:
+    route = respx.request(method, f"{TEST_BASE_URL}/campaign/create").mock(side_effect=error)
+    client = NextdoorAdsClient(settings)
+
+    with pytest.raises(error):
+        await client.request(method, "/campaign/create", json_body={"name": "x"})
+
+    assert route.call_count == 1
+
+
+@pytest.mark.parametrize("status", [429, 503, 504])
+@respx.mock
+@pytest.mark.asyncio
+async def test_get_is_still_retried_with_the_production_retry_default(
+    settings: Settings, status: int
+) -> None:
+    delays: list[float] = []
+
+    async def record_sleep(delay: float) -> None:
+        delays.append(delay)
+
+    route = respx.get(f"{TEST_BASE_URL}/me").mock(
+        return_value=httpx.Response(status, json={"message": "busy"})
+    )
+    client = NextdoorAdsClient(settings, sleep=record_sleep)
+
+    with pytest.raises(NextdoorAdsAPIError) as caught:
+        await client.request("GET", "/me")
+
+    assert caught.value.status_code == status
+    assert route.call_count == MAX_RETRIES + 1
+    assert len(delays) == MAX_RETRIES
+
+
+MALFORMED_PAGES = [
+    {"warnings": ["read unavailable"], "page_info": {}},
+    {"warnings": ["read unavailable"], "page_info": {"end_cursor": None}},
+    {"data": [{"id": "campaign-1"}], "page_info": {"end_cursor": None}},
+    {"page_info": {"end_cursor": None}},
+    {"campaigns": None, "page_info": {"end_cursor": None}},
+    {"campaigns": {"id": "campaign-1"}, "page_info": {"end_cursor": None}},
+    {"campaigns": ["read unavailable"], "page_info": {"end_cursor": None}},
+    {"campaigns": [{"id": "campaign-1"}, None], "page_info": {"end_cursor": None}},
+]
+
+
+@pytest.mark.parametrize("payload", MALFORMED_PAGES)
+@respx.mock
+@pytest.mark.asyncio
+async def test_malformed_collection_page_is_rejected(
+    settings: Settings, payload: dict[str, object]
+) -> None:
+    respx.get(f"{TEST_BASE_URL}/advertiser/campaign/list").mock(
+        return_value=httpx.Response(200, json=payload)
+    )
+    client = NextdoorAdsClient(settings, max_retries=0)
+
+    with pytest.raises(NextdoorAdsResponseError) as caught:
+        await client.paginate(
+            "/advertiser/campaign/list",
+            body={"advertiser_id": "advertiser-1"},
+            item_key="campaigns",
+            limit=10,
+        )
+
+    assert "read unavailable" not in str(caught.value)
+    assert "campaign-1" not in str(caught.value)
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_collection_is_read_from_an_explicit_alias_only(settings: Settings) -> None:
+    respx.get(f"{TEST_BASE_URL}/adgroup/list").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "adgroups": [{"id": "adgroup-1"}],
+                "warnings": ["ignored"],
+                "page_info": {"end_cursor": None},
+            },
+        )
+    )
+    client = NextdoorAdsClient(settings, max_retries=0)
+    request = {"advertiser_id": "advertiser-1", "campaign_id": "campaign-1"}
+
+    result = await client.paginate(
+        "/adgroup/list", body=request, item_key="ad_groups", item_aliases=("adgroups",), limit=10
+    )
+
+    assert result["ad_groups"] == [{"id": "adgroup-1"}]
+    assert result["returned_count"] == 1
+    with pytest.raises(NextdoorAdsResponseError):
+        await client.paginate("/adgroup/list", body=request, item_key="ad_groups", limit=10)

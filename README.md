@@ -32,7 +32,7 @@ Nextdoor Ads MCP server is a [Model Context Protocol](https://modelcontextprotoc
 - Reads advertiser context, campaigns, ad groups, creatives and performance figures.
 - Resolves service-area ZIP codes to Nextdoor Ads targeting IDs.
 - Creates campaign containers, ad groups and emailed performance reports, each behind a preview and an explicit confirmation.
-- Pages list results with a cursor, throttles requests, and retries rate-limit and server errors.
+- Pages list results with a cursor, throttles requests, and retries rate-limit and server errors on reads. A confirmed write is sent once and never retried automatically.
 - Returns successful non-JSON responses, including CSV reports, as structured content.
 - Ships prompts for the reporting jobs a law-firm marketer runs most, and reference resources that describe limits and safety rules.
 
@@ -85,8 +85,10 @@ The three list calls take `limit` (1 to 1000, default 100) and an optional `curs
 The preview also carries the exact request body and an `undo` note. Repeat the same call with `confirm=true` to send it.
 
 - `confirm` must be a JSON boolean. The strings `"true"` and `"yes"` and the number `1` are refused with `VALIDATION_ERROR` instead of being read as approval.
-- Inputs are checked before the preview is built. Blank names and IDs, malformed recipient addresses, a date range that ends before it starts, non-finite numbers and malformed money amounts are refused.
-- Money amounts in `bid` and `budget` are strings such as `"USD 10"`: a three-letter currency code, one space and a plain decimal number. The preview repeats each amount digit for digit, with no rounding.
+- Inputs are checked before the preview is built. Blank names and IDs, malformed recipient addresses (including doubled dots and malformed domains), a date range that ends before it starts, non-finite numbers and malformed money amounts are refused.
+- Money amounts in `bid` and `budget` are strings such as `"USD 10"`: a three-letter currency code, one space and a plain decimal number. Every `amount` field, and every field whose name ends in `_amount`, must hold such a string; an object or a list in its place is refused. The preview repeats each amount digit for digit, with no rounding.
+- Ad-group schedule times are zoned ISO-8601 strings with a UTC offset, such as `2026-08-10T09:00:00-04:00`, optionally followed by a zone name in square brackets. A value that does not parse, or an end time earlier than the start time, is refused. Accepted values are sent exactly as supplied.
+- A confirmed write is sent to Nextdoor once. It is never retried automatically, so an error after `confirm=true` cannot turn into a duplicate campaign, ad group or report email.
 - `reversible` is `false` on each preview, because this server cannot undo what it creates and a sent email cannot be recalled.
 
 ## Prompts
@@ -101,7 +103,7 @@ The server registers 5 prompts for paid-media work at a law firm or its agency. 
 | `creative_review_status` | `advertiser_id` | Lists creatives as approved, pending or rejected and flags ad copy for attorney review. |
 | `email_performance_report` | `advertiser_id`, `start_date`, `end_date`, `recipient_emails` | Previews a report, then sends it once you approve the recipients and dates. |
 
-Dates are `YYYY-MM-DD` and inclusive. Free-text arguments are placed in the prompt as quoted data. Where ad copy appears, the prompts flag guarantees and the words "best", "expert" and "specialist" for attorney review. They do not say whether copy meets an advertising rule; that call belongs to the firm.
+Dates are `YYYY-MM-DD` and inclusive. Free-text arguments are placed in the prompt as quoted data. A rendered prompt is at most 4,000 characters: 500 ZIP codes or 20 typical recipient addresses fit, and input too large to fit is refused with `VALIDATION_ERROR` and advice to split the batch. Nothing is dropped to make it fit. Where ad copy appears, the prompts flag guarantees and the words "best", "expert" and "specialist" for attorney review. They do not say whether copy meets an advertising rule; that call belongs to the firm.
 
 ## Resources
 
@@ -121,7 +123,7 @@ The server also sends `instructions` at initialization: tool counts, the confirm
 - Python 3.10+
 - [uv](https://docs.astral.sh/uv/)
 - An access token for Nextdoor Ads API access
-- An MCP client such as Claude Desktop, Claude Code, Cursor or Codex
+- An MCP client such as Claude Desktop, Claude Code or Cursor; see [Client setup](#client-setup) for each supported client
 
 Nextdoor Ads API access requires approval. Generate an access token in [Nextdoor Ads Manager](https://ads.nextdoor.com/v2/manage/api).
 
@@ -245,7 +247,7 @@ Point the MCP client at `http://127.0.0.1:8080/mcp`.
 
 - **Credentials.** The token is read from the environment, sent only to Nextdoor as a Bearer token, and never logged, returned or accepted as a tool argument.
 - **Writes.** Three calls change the account, and each needs `confirm=true` after a preview. The server cannot update or remove what it creates.
-- **Email.** `create_report` makes Nextdoor email the report to every recipient in the call. A sent email cannot be recalled, so check the recipient list in the preview.
+- **Email.** `create_report` makes Nextdoor email the report to every recipient in the call. A sent email cannot be recalled, so check the recipient list in the preview. Because that email is irreversible, the call carries the destructive annotation.
 - **Ad spend.** `experimental_create_ad_group` sets a bid and a budget. Approve the amounts shown in the preview before confirming.
 - **Errors and logs.** Failures return fixed text. Nextdoor's error text, response bodies and request URLs are never returned or logged.
 - **Identifiers.** Record IDs that become part of a URL path accept only ASCII letters, digits, underscores and hyphens.
@@ -262,12 +264,16 @@ A failed tool call returns an MCP error result (`isError`) whose text starts wit
 | `PERMISSION_DENIED` | HTTP 403. Check the account permissions and API approval behind the token. |
 | `NOT_FOUND` | HTTP 404. Check the record ID and whether the login can see the advertiser. |
 | `VALIDATION_ERROR` | Input that fails the tool schema or the checks above, a non-boolean `confirm`, a malformed ID, or any other rejected request such as HTTP 400 or 422. |
-| `RATE_LIMITED` | HTTP 429 after the automatic retries. Wait before retrying. |
-| `UPSTREAM_ERROR` | HTTP 5xx after the automatic retries, a failed connection, or a response the server could not read. |
+| `RATE_LIMITED` | HTTP 429. A read gets here after the automatic retries; a write gets here on its only attempt. Wait before retrying. |
+| `UPSTREAM_ERROR` | HTTP 5xx, after the automatic retries for a read and on the only attempt for a write. Also a failed connection, or a response the server could not read, such as a list page without the expected collection. |
 | `TIMEOUT` | The request timed out, or Nextdoor answered HTTP 408 or 504. The outcome is unknown. |
 | `UNSUPPORTED` | HTTP 405 or 501 from Nextdoor, or a tool name this server does not register. |
 
-HTTP 429 and 5xx responses are retried up to 3 times, so a request is attempted at most 4 times. The delay is random, up to 0.5 seconds before the first retry, then 1 and 2 seconds; a numeric `Retry-After` header sets the delay instead. Retries apply to confirmed writes as well as reads, so after `RATE_LIMITED`, `UPSTREAM_ERROR` or `TIMEOUT` check whether the write completed before repeating it. A campaign or an ad group can be found by listing; a report cannot be looked up without its ID. Connection failures and timeouts are not retried. The HTTP timeout is 30 seconds, and a process-local limiter holds traffic to 100 requests per minute.
+**Reads are retried; writes never are.** A read is a `GET` request. When Nextdoor answers a read with HTTP 429 or 5xx, the server retries it up to 3 times, so a read is attempted at most 4 times. The delay is random, up to 0.5 seconds before the first retry, then 1 and 2 seconds; a numeric `Retry-After` header sets the delay instead.
+
+The three write calls send one `POST` each and are never retried automatically, whatever the status code. Nextdoor may have applied a write even though it answered with an error, and a second attempt could create a duplicate campaign or ad group, or email the report twice. After `RATE_LIMITED`, `UPSTREAM_ERROR` or `TIMEOUT` on a write, treat the outcome as uncertain and check Nextdoor Ads Manager before repeating the call. A campaign or an ad group can also be found by listing; a report cannot be looked up without its ID.
+
+Connection failures and timeouts are not retried for reads or writes. The HTTP timeout is 30 seconds, and a process-local limiter holds traffic to 100 requests per minute.
 
 A prompt called with an invalid argument, such as a date that is not `YYYY-MM-DD`, returns a JSON-RPC invalid-params error whose message starts with `VALIDATION_ERROR`.
 
@@ -288,7 +294,8 @@ The server exits with status 1 and a message that names the setting when `NEXTDO
 
 - Some documented `GET` requests include a JSON body. Proxies may reject GET bodies; verify this behavior with your network and API access.
 - No call lists ads, updates a record or removes one.
-- Money values keep Nextdoor's string representation. Stats use inclusive `YYYY-MM-DD` ranges; ad-group schedules use zoned ISO-8601 strings.
+- Money values keep Nextdoor's string representation. Stats use inclusive `YYYY-MM-DD` ranges; ad-group schedules use zoned ISO-8601 strings with a UTC offset.
+- A list response must carry the expected collection (`campaigns`, `ad_groups` or `creatives`) as a list of objects. A page without it is reported as `UPSTREAM_ERROR`; the server does not guess at another list in the response.
 - A sub-objective is accepted only with the `CONSIDERATION` objective.
 - Successful non-JSON responses are returned as structured JSON containing `content` and `content_type`.
 - Nextdoor does not document the general API error envelope or several status-code behaviors.

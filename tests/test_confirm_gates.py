@@ -102,6 +102,82 @@ INVALID_INPUTS: list[tuple[str, dict[str, Any], str]] = [
         {"custom_audience_targeting": {"weights": [1.0, float("inf")]}},
         "custom_audience_targeting must contain only finite numbers",
     ),
+    # An amount key must hold a currency string itself; a container in its place is refused.
+    ("experimental_create_ad_group", {"bid": {"amount": {}}}, "bid money amounts"),
+    ("experimental_create_ad_group", {"budget": {"amount": []}}, "budget money amounts"),
+    (
+        "experimental_create_ad_group",
+        {"bid": {"amount": {"value": "USD 10"}}},
+        "bid money amounts",
+    ),
+    (
+        "experimental_create_ad_group",
+        {"budget": {"amount": ["USD 100"]}},
+        "budget money amounts",
+    ),
+    ("experimental_create_ad_group", {"bid": {"max_amount": {}}}, "bid money amounts"),
+    (
+        "experimental_create_ad_group",
+        {"budget": {"tiers": [{"amount": "USD 1"}, {"floor_amount": []}]}},
+        "budget money amounts",
+    ),
+    # Schedule times must parse as zoned ISO-8601 and must not run backwards.
+    (
+        "experimental_create_ad_group",
+        {"start_time": "tomorrow"},
+        "start_time must be an ISO-8601 date and time with a UTC offset",
+    ),
+    (
+        "experimental_create_ad_group",
+        {"start_time": "2026-08-10"},
+        "start_time must be an ISO-8601 date and time with a UTC offset",
+    ),
+    (
+        "experimental_create_ad_group",
+        {"start_time": "2026-08-10T09:00:00"},
+        "start_time must be an ISO-8601 date and time with a UTC offset",
+    ),
+    (
+        "experimental_create_ad_group",
+        {"start_time": "2026-13-40T09:00:00-04:00"},
+        "start_time must be an ISO-8601 date and time with a UTC offset",
+    ),
+    (
+        "experimental_create_ad_group",
+        {"end_time": "next week"},
+        "end_time must be an ISO-8601 date and time with a UTC offset",
+    ),
+    (
+        "experimental_create_ad_group",
+        {"end_time": "2026-08-09T09:00:00-04:00"},
+        "end_time must not be earlier than start_time",
+    ),
+    (
+        "experimental_create_ad_group",
+        {"end_time": "2026-08-10T12:59:59Z"},
+        "end_time must not be earlier than start_time",
+    ),
+    # Recipient addresses with doubled dots or a malformed domain are refused.
+    (
+        "create_report",
+        {"recipient_emails": ["person@example..com"]},
+        "one email address per entry",
+    ),
+    (
+        "create_report",
+        {"recipient_emails": ["first..last@example.test"]},
+        "one email address per entry",
+    ),
+    ("create_report", {"recipient_emails": ["person@.example.test"]}, "one email address"),
+    ("create_report", {"recipient_emails": ["person@example.test."]}, "one email address"),
+    ("create_report", {"recipient_emails": ["person@-example.test"]}, "one email address"),
+    ("create_report", {"recipient_emails": ["person@example"]}, "one email address"),
+    ("create_report", {"recipient_emails": [".person@example.test"]}, "one email address"),
+    (
+        "create_report",
+        {"recipient_emails": ["ok@example.test", "person@example..com"]},
+        "one email address per entry",
+    ),
 ]
 
 
@@ -361,3 +437,114 @@ async def test_tool_function_itself_refuses_a_non_boolean_confirm(
         await tool.fn(**typed(tool_name), confirm=confirm)
 
     assert respx.calls.call_count == 0
+
+
+@pytest.mark.parametrize(
+    "recipient",
+    [
+        "reports@example.test",
+        "first.last@mail.example.test",
+        "o'brien+reports@example-law.test",
+        "a_b@sub-domain.example.co.uk",
+    ],
+)
+@respx.mock
+@pytest.mark.asyncio
+async def test_well_formed_recipient_addresses_still_reach_the_preview(recipient: str) -> None:
+    result = await call("create_report", sample("create_report", recipient_emails=[recipient]))
+
+    assert not result.is_error
+    assert result.structured_content["recipients"] == [recipient]
+    assert respx.calls.call_count == 0
+
+
+@pytest.mark.parametrize(
+    ("start_time", "end_time"),
+    [
+        ("2026-08-10T09:00:00-04:00[America/New_York]", None),
+        ("2026-08-10T09:00:00-04:00", "2026-08-10T09:00:00-04:00"),
+        ("2026-08-10T09:00-04:00", "2026-09-10T09:00:00.250-04:00[America/New_York]"),
+        ("2026-08-10T13:00:00Z", "2026-08-10T09:00:01-04:00"),
+    ],
+)
+@respx.mock
+@pytest.mark.asyncio
+async def test_valid_schedule_times_are_previewed_exactly_as_supplied(
+    start_time: str, end_time: str | None
+) -> None:
+    arguments = sample(AD_GROUP, start_time=start_time)
+    if end_time is not None:
+        arguments["end_time"] = end_time
+
+    preview = (await call(AD_GROUP, arguments)).structured_content
+
+    assert preview["status"] == "confirmation_required"
+    assert preview["request"]["start_time"] == start_time
+    assert preview["request"].get("end_time") == end_time
+    assert respx.calls.call_count == 0
+
+
+@pytest.mark.parametrize("tool_name", WRITE_NAMES)
+@respx.mock
+@pytest.mark.asyncio
+async def test_write_called_with_none_or_omitted_arguments_is_a_coded_error(
+    tool_name: str,
+) -> None:
+    with pytest.raises(ToolError) as with_none:
+        await mcp.call_tool(tool_name, None)
+    with pytest.raises(ToolError) as omitted:
+        await mcp.call_tool(tool_name)
+
+    for raised in (with_none, omitted):
+        message = str(raised.value)
+        assert message.startswith("VALIDATION_ERROR: ")
+        assert "confirmation_required" not in message
+        assert "Traceback" not in message
+    assert respx.calls.call_count == 0
+
+
+@pytest.mark.parametrize("arguments", [[], ["advertiser-1"], "advertiser-1", 7, True])
+@pytest.mark.parametrize("tool_name", [*WRITE_NAMES, "get_authenticated_context"])
+@respx.mock
+@pytest.mark.asyncio
+async def test_non_object_arguments_are_refused_with_a_coded_error(
+    tool_name: str, arguments: object
+) -> None:
+    with pytest.raises(ToolError) as raised:
+        await mcp.call_tool(tool_name, arguments)
+
+    assert str(raised.value).startswith("VALIDATION_ERROR: Tool arguments must be a JSON object.")
+    assert respx.calls.call_count == 0
+
+
+@pytest.mark.parametrize("arguments", [None, {}, OMITTED], ids=["none", "empty", "omitted"])
+@respx.mock
+@pytest.mark.asyncio
+async def test_zero_input_read_works_with_none_empty_or_omitted_arguments(
+    arguments: object,
+) -> None:
+    payload = {"user": {"id": "user-1"}}
+    route = respx.get(f"{TEST_BASE_URL}/me").mock(return_value=httpx.Response(200, json=payload))
+
+    if arguments == OMITTED:
+        result = await mcp.call_tool("get_authenticated_context")
+    else:
+        result = await mcp.call_tool("get_authenticated_context", arguments)
+
+    assert not result.is_error
+    assert result.structured_content == payload
+    assert route.call_count == 1
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_client_call_without_arguments_reaches_a_zero_input_read() -> None:
+    payload = {"user": {"id": "user-1"}}
+    route = respx.get(f"{TEST_BASE_URL}/me").mock(return_value=httpx.Response(200, json=payload))
+
+    async with Client(mcp) as client:
+        result = await client.call_tool("get_authenticated_context")
+
+    assert not result.is_error
+    assert result.structured_content == payload
+    assert route.call_count == 1

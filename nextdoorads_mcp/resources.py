@@ -10,17 +10,16 @@ from typing import Any
 from mcp.server import MCPServer
 
 from nextdoorads_mcp.constants import (
-    CURSOR_PAGINATION,
     DEFAULT_LIST_LIMIT,
     ENUMS,
     MAX_LIST_LIMIT,
     MAX_PAGE_SIZE,
     MAX_POSTAL_CODES,
     MAX_RETRIES,
-    PAGINATED_TOOLS,
     RATE_LIMIT_REQUESTS,
     SUB_OBJECTIVE_PARENT,
     TOOL_GROUPS,
+    TOOL_PAGINATION,
 )
 
 _DELETE_NAME = re.compile(
@@ -95,12 +94,14 @@ tool, so a record it creates can only be changed or removed in Nextdoor Ads Mana
   VALIDATION_ERROR and nothing is sent.
 - Inputs are checked before a preview is built. Blank names and IDs, malformed recipients, a
   date range that ends before it starts, non-finite numbers and malformed money amounts are
-  refused with VALIDATION_ERROR.
+  refused with VALIDATION_ERROR. So is an ad-group schedule time that is not a zoned ISO-8601
+  date and time with a UTC offset, or an end time earlier than the start time.
 
 ## Email
 
 `create_report` makes Nextdoor email the report to each recipient named in the call. A sent
 email cannot be recalled. Use only the addresses the user typed, and show them in the preview.
+The tool is annotated as destructive for that reason, though it removes no record.
 
 ## Ad spend
 
@@ -142,11 +143,15 @@ Each error starts with one code, then says what happened and what to check: AUTH
 PERMISSION_DENIED, NOT_FOUND, VALIDATION_ERROR, RATE_LIMITED, UPSTREAM_ERROR, TIMEOUT or
 UNSUPPORTED. Vendor error text is never returned.
 
-The server retries HTTP 429 and 5xx responses up to {MAX_RETRIES} times, writes included, and
-holds traffic to {RATE_LIMIT_REQUESTS} requests per minute. After RATE_LIMITED, UPSTREAM_ERROR
-or TIMEOUT on a write, check whether it completed before repeating it. A campaign or an ad
-group can be found by listing. A report cannot be looked up without its ID, so tell the user
-the outcome is unknown.
+Reads retry HTTP 429 and 5xx responses up to {MAX_RETRIES} times. Writes are sent once and
+are never retried automatically, whatever the status code or timeout, because a repeated
+write could create a second campaign, ad group or emailed report. The server holds traffic to
+{RATE_LIMIT_REQUESTS} requests per minute.
+
+After RATE_LIMITED, UPSTREAM_ERROR or TIMEOUT on a write, the outcome is uncertain. Check
+Nextdoor Ads Manager before repeating the write. A campaign or an ad group can also be found
+by listing. A report cannot be looked up without its ID, so tell the user the outcome is
+unknown.
 
 ## Credentials and transport
 
@@ -201,7 +206,7 @@ async def build_capabilities(server: MCPServer) -> dict[str, Any]:
                 "class": classes[tool.name],
                 "group": TOOL_GROUPS.get(tool.name, tool.name),
                 "confirm": "confirm" in tool.input_schema.get("properties", {}),
-                "pagination": CURSOR_PAGINATION if tool.name in PAGINATED_TOOLS else None,
+                "pagination": TOOL_PAGINATION.get(tool.name),
             }
             for tool in tools
         },

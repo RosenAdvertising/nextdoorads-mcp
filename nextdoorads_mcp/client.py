@@ -8,7 +8,7 @@ import logging
 import random
 import time
 from collections import deque
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Any
 
 import httpx
@@ -79,7 +79,7 @@ class RequestRateLimiter:
 
 
 class NextdoorAdsClient:
-    """Bearer-authenticated client with retries, throttling, and cursor pagination."""
+    """Bearer-authenticated client with read retries, throttling, and cursor pagination."""
 
     def __init__(
         self,
@@ -110,18 +110,25 @@ class NextdoorAdsClient:
         *,
         json_body: Mapping[str, Any] | None = None,
     ) -> JsonObject:
-        """Send one API request and return a JSON-serializable object."""
+        """Send one API request and return a JSON-serializable object.
+
+        Only GET reads are retried on HTTP 429 and 5xx. Any other method is a write and is
+        sent exactly once: Nextdoor may have applied a write whose response was an error, so
+        a second attempt could create a duplicate campaign, ad group, or emailed report.
+        Timeouts and connection failures are never retried for any method.
+        """
         url = f"{self._base_url}/{path.lstrip('/')}"
         headers = {
             "Authorization": f"Bearer {self._access_token}",
             "Accept": "application/json, text/csv",
         }
+        attempts = self._max_retries + 1 if method == "GET" else 1
 
         async with httpx.AsyncClient(
             timeout=self._timeout_seconds,
             transport=self._transport,
         ) as http_client:
-            for attempt in range(self._max_retries + 1):
+            for attempt in range(attempts):
                 await self._rate_limiter.acquire()
                 response = await http_client.request(
                     method,
@@ -131,7 +138,7 @@ class NextdoorAdsClient:
                 )
                 if response.status_code != 429 and not 500 <= response.status_code < 600:
                     break
-                if attempt == self._max_retries:
+                if attempt == attempts - 1:
                     break
                 await self._sleep(self._retry_delay(response, attempt))
 
@@ -148,8 +155,13 @@ class NextdoorAdsClient:
         item_key: str,
         limit: int,
         cursor: str | None = None,
+        item_aliases: Sequence[str] = (),
     ) -> JsonObject:
-        """Collect cursor-paginated results without exceeding the vendor page-size cap."""
+        """Collect cursor-paginated results without exceeding the vendor page-size cap.
+
+        Rows are read from `item_key`, or from one of `item_aliases` when the vendor spells
+        the collection differently. A page with neither key is rejected as malformed.
+        """
         if limit < 1:
             raise ValueError("limit must be at least 1")
 
@@ -165,14 +177,13 @@ class NextdoorAdsClient:
                 "cursor": next_cursor,
             }
             payload = await self.request("GET", path, json_body=request_body)
-            page_items = _page_items(payload, item_key)
+            page_items = _page_items(payload, item_key, item_aliases)
             items.extend(page_items[:page_size])
 
             page_info = payload.get("page_info")
             if not isinstance(page_info, dict):
                 raise NextdoorAdsResponseError(
-                    "Nextdoor Ads pagination response omitted object field "
-                    f"'page_info': {payload!r}"
+                    "Nextdoor Ads pagination response omitted object field 'page_info'"
                 )
             last_page_info = dict(page_info)
             end_cursor = page_info.get("end_cursor")
@@ -202,17 +213,26 @@ class NextdoorAdsClient:
         return self._jitter() * exponential_cap
 
 
-def _page_items(payload: JsonObject, item_key: str) -> list[Any]:
-    value = payload.get(item_key)
-    if isinstance(value, list):
-        return value
+def _page_items(payload: JsonObject, item_key: str, aliases: Sequence[str] = ()) -> list[Any]:
+    """Return the rows under the expected collection key, or under an allowed alias.
 
-    candidates = [candidate for candidate in payload.values() if isinstance(candidate, list)]
-    if len(candidates) == 1:
-        return candidates[0]
-    raise NextdoorAdsResponseError(
-        f"Nextdoor Ads pagination response omitted list field '{item_key}': {payload!r}"
-    )
+    Any other list in the payload is ignored. Treating a sole unrelated list, such as
+    vendor warnings, as the collection would present error text as account records.
+    The payload is kept out of the exception text because it can hold account data.
+    """
+    for key in (item_key, *aliases):
+        if key in payload:
+            rows = payload[key]
+            break
+    else:
+        raise NextdoorAdsResponseError(
+            f"Nextdoor Ads pagination response omitted list field '{item_key}'"
+        )
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        raise NextdoorAdsResponseError(
+            f"Nextdoor Ads pagination response field '{item_key}' is not a list of objects"
+        )
+    return rows
 
 
 def _structured_response(response: httpx.Response) -> JsonObject:

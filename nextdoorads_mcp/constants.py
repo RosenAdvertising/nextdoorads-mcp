@@ -10,7 +10,11 @@ MAX_LIST_LIMIT = 1000
 MAX_PAGE_SIZE = 500
 MAX_POSTAL_CODES = 500
 
+# A rendered prompt longer than this is refused, never truncated.
+MAX_PROMPT_CHARACTERS = 4000
+
 # Retry behavior of the HTTP client, published in the instructions and safety reference.
+# MAX_RETRIES applies to GET reads only. A write is sent once and never retried.
 MAX_RETRIES = 3
 REQUEST_TIMEOUT_SECONDS = 30.0
 RATE_LIMIT_REQUESTS = 100
@@ -46,7 +50,6 @@ ENUMS: dict[str, tuple[str, ...]] = {
 
 # Cursor paging shared by every list tool: `limit` bounds the total, `cursor` continues.
 CURSOR_PAGINATION: dict[str, Any] = {
-    "class": "PG-B",
     "parameters": {
         "limit": {"default": DEFAULT_LIST_LIMIT, "maximum": MAX_LIST_LIMIT},
         "cursor": {"default": None},
@@ -55,7 +58,20 @@ CURSOR_PAGINATION: dict[str, Any] = {
     "vendor_page_size": MAX_PAGE_SIZE,
 }
 
-PAGINATED_TOOLS: tuple[str, ...] = ("list_campaigns", "list_ad_groups", "list_creatives")
+# Paging class published for each list tool. The parameters and bounds above are shared.
+PAGINATION_CLASSES: dict[str, str] = {
+    "list_campaigns": "PG-A",
+    "list_ad_groups": "PG-A",
+    "list_creatives": "PG-B",
+}
+
+# The full paging entry served in the capability map, keyed by list tool.
+TOOL_PAGINATION: dict[str, dict[str, Any]] = {
+    name: {"class": paging_class, **CURSOR_PAGINATION}
+    for name, paging_class in PAGINATION_CLASSES.items()
+}
+
+PAGINATED_TOOLS: tuple[str, ...] = tuple(PAGINATION_CLASSES)
 
 TOOL_GROUPS: dict[str, str] = {
     "get_authenticated_context": "account",

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
 import httpx
@@ -40,13 +41,16 @@ INVALID_INPUT_MESSAGE = (
     "VALIDATION_ERROR: Invalid tool input or response. "
     "Check the tool schema and the supplied values."
 )
+# Reads reach these two after the automatic retries; a write reaches them on its only attempt.
 RATE_LIMITED_MESSAGE = (
-    "RATE_LIMITED: Nextdoor Ads rate limit reached after automatic retries. "
-    "Wait a minute before retrying, and check whether any write completed first."
+    "RATE_LIMITED: Nextdoor Ads rate limit reached. "
+    "Reads were already retried and writes are sent once, so wait a minute and check whether "
+    "any write completed before repeating it."
 )
 UPSTREAM_MESSAGE = (
-    "UPSTREAM_ERROR: Nextdoor Ads service error after automatic retries. "
-    "Check whether any write completed before retrying."
+    "UPSTREAM_ERROR: Nextdoor Ads service error. "
+    "Reads were already retried and writes are sent once, so check whether any write completed "
+    "before repeating it."
 )
 CONNECTION_MESSAGE = (
     "UPSTREAM_ERROR: Connection to Nextdoor Ads failed, so the outcome is unknown. "
@@ -72,6 +76,10 @@ UNKNOWN_TOOL_MESSAGE = (
 CONFIRM_TYPE_MESSAGE = (
     "VALIDATION_ERROR: confirm must be the JSON boolean true or false. "
     "Omit confirm to preview the write, then send confirm=true only after the user approves."
+)
+ARGUMENTS_TYPE_MESSAGE = (
+    "VALIDATION_ERROR: Tool arguments must be a JSON object. "
+    "Send the parameters as named fields, or omit arguments for a tool that takes none."
 )
 
 _TIMEOUT_STATUSES = frozenset({408, 504})
@@ -166,10 +174,23 @@ def validate_confirm_argument(arguments: dict[str, Any]) -> None:
 class SafeMCPServer(MCPServer):
     """Translate failures before the SDK logs or returns their private details."""
 
-    async def call_tool(self, name: str, arguments: dict[str, Any], context: Any = None) -> Any:
-        validate_confirm_argument(arguments)
-        validate_path_arguments(name, arguments)
+    async def call_tool(
+        self, name: str, arguments: dict[str, Any] | None = None, context: Any = None
+    ) -> Any:
+        """Run one tool, treating omitted or null arguments as an empty object.
+
+        Every check sits inside the try block, so a missing or malformed arguments value
+        becomes a coded error rather than an unhandled exception.
+        """
         try:
+            if arguments is None:
+                arguments = {}
+            elif not isinstance(arguments, Mapping):
+                raise ToolError(ARGUMENTS_TYPE_MESSAGE)
+            else:
+                arguments = dict(arguments)
+            validate_confirm_argument(arguments)
+            validate_path_arguments(name, arguments)
             return await super().call_tool(name, arguments, context)
         except UnexpectedToolError as exc:
             raise safe_error(exc.__cause__ or exc) from None

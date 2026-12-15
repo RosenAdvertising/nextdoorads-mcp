@@ -196,6 +196,59 @@ async def test_list_tool_round_trip(
     assert json.loads(route.calls[0].request.content) == expected_body
 
 
+MALFORMED_PAGE = {"warnings": ["read unavailable"], "page_info": {}}
+
+
+@pytest.mark.parametrize(
+    ("tool_name", "arguments", "path", "item_key", "base_body"),
+    LIST_TOOL_CASES,
+    ids=[case[0] for case in LIST_TOOL_CASES],
+)
+@respx.mock
+@pytest.mark.asyncio
+async def test_list_tool_rejects_a_page_without_its_collection(
+    tool_name: str,
+    arguments: dict[str, Any],
+    path: str,
+    item_key: str,
+    base_body: dict[str, Any],
+) -> None:
+    route = respx.get(f"{TEST_BASE_URL}{path}").mock(
+        return_value=httpx.Response(200, json=MALFORMED_PAGE)
+    )
+
+    async with Client(mcp) as client:
+        result = await client.call_tool(tool_name, arguments)
+
+    assert result.is_error
+    text = result.content[0].text
+    assert text.startswith("UPSTREAM_ERROR: ")
+    assert "read unavailable" not in text
+    assert item_key not in text
+    assert result.structured_content is None
+    assert route.call_count == 1
+    assert base_body["advertiser_id"] == "advertiser-1"
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_list_ad_groups_accepts_the_vendor_spelling_of_its_collection() -> None:
+    respx.get(f"{TEST_BASE_URL}/adgroup/list").mock(
+        return_value=httpx.Response(
+            200,
+            json={"adgroups": [{"id": "adgroup-1"}], "page_info": {"end_cursor": None}},
+        )
+    )
+
+    result = await call_tool(
+        "list_ad_groups", {"advertiser_id": "advertiser-1", "campaign_id": "campaign-1"}
+    )
+
+    assert result["ad_groups"] == [{"id": "adgroup-1"}]
+    assert result["returned_count"] == 1
+    assert result["next_cursor"] is None
+
+
 @respx.mock
 @pytest.mark.asyncio
 async def test_experimental_get_report_round_trip() -> None:

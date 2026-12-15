@@ -11,11 +11,19 @@ from mcp import Client
 from nextdoorads_mcp import server as server_module
 from nextdoorads_mcp.client import NextdoorAdsClient
 from nextdoorads_mcp.config import Settings
-from nextdoorads_mcp.constants import CURSOR_PAGINATION, PAGINATED_TOOLS, TOOL_GROUPS
+from nextdoorads_mcp.constants import TOOL_GROUPS, TOOL_PAGINATION
 from nextdoorads_mcp.server import configure_client
 
 TEST_BASE_URL = "https://ads.nextdoor.test/v2/api"
 TEST_TOKEN = "offline-test-token"
+
+# The paging class each list tool must publish, written out here on purpose rather than
+# read from the server constants, so a silent change to either side fails the suite.
+EXPECTED_PAGINATION_CLASSES: dict[str, str] = {
+    "list_campaigns": "PG-A",
+    "list_ad_groups": "PG-A",
+    "list_creatives": "PG-B",
+}
 
 REPORT_SAMPLE: dict[str, Any] = {
     "advertiser_id": "advertiser-1",
@@ -97,10 +105,7 @@ class ContractApp:
     prompt_samples = PROMPT_SAMPLES
     tool_samples = WRITE_SAMPLES
     metadata = {  # noqa: RUF012
-        name: {
-            "group": group,
-            "pagination": CURSOR_PAGINATION if name in PAGINATED_TOOLS else None,
-        }
+        name: {"group": group, "pagination": TOOL_PAGINATION.get(name)}
         for name, group in TOOL_GROUPS.items()
     }
 
@@ -148,6 +153,14 @@ def gold_adapter(settings: Settings) -> ContractFactory:
 
     @asynccontextmanager
     async def factory(_contract: dict[str, Any]) -> AsyncIterator[ContractApp]:
+        assert ContractApp.metadata["list_campaigns"]["pagination"]["class"] == "PG-A"
+        assert ContractApp.metadata["list_ad_groups"]["pagination"]["class"] == "PG-A"
+        assert ContractApp.metadata["list_creatives"]["pagination"]["class"] == "PG-B"
+        assert {
+            name: entry["pagination"]["class"]
+            for name, entry in ContractApp.metadata.items()
+            if entry["pagination"] is not None
+        } == EXPECTED_PAGINATION_CLASSES
         previous = server_module._client
         async with Client(server_module.mcp) as client:
             app = ContractApp(client)
