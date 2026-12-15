@@ -33,5 +33,6 @@ async def test_tool_metadata_is_structured_described_and_safe() -> None:
     by_name = {tool.name: tool for tool in result.tools}
     for write_name in ("create_report", "create_campaign", "experimental_create_ad_group"):
         schema = by_name[write_name].input_schema
-        assert "confirm" in schema["required"]
+        assert "confirm" not in schema["required"]
         assert schema["properties"]["confirm"]["type"] == "boolean"
+        assert schema["properties"]["confirm"]["default"] is False

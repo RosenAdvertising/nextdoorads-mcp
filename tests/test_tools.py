@@ -328,6 +328,7 @@ async def test_write_tools_reject_missing_confirmation(
     async with Client(mcp) as client:
         result = await client.call_tool(tool_name, unconfirmed)
 
-    assert result.is_error
-    assert "confirm must be true" in result.content[0].text
+    assert not result.is_error
+    assert result.structured_content["status"] == "confirmation_required"
+    assert result.structured_content["retry_with"] == {"confirm": True}
     assert respx.calls.call_count == 0

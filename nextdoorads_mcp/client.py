@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import random
 import time
 from collections import deque
@@ -13,12 +14,19 @@ from typing import Any
 import httpx
 
 from nextdoorads_mcp.config import Settings
+from nextdoorads_mcp.constants import (
+    MAX_PAGE_SIZE,
+    MAX_RETRIES,
+    RATE_LIMIT_PERIOD_SECONDS,
+    RATE_LIMIT_REQUESTS,
+    REQUEST_TIMEOUT_SECONDS,
+)
 
-MAX_PAGE_SIZE = 500
-RATE_LIMIT_REQUESTS = 100
-RATE_LIMIT_PERIOD_SECONDS = 60.0
 JsonObject = dict[str, Any]
 Sleep = Callable[[float], Awaitable[None]]
+
+# HTTPX logs each request URL at INFO, and those URLs carry record IDs. Keep them out of logs.
+logging.getLogger("httpx").setLevel(logging.WARNING)
 
 
 class NextdoorAdsAPIError(RuntimeError):
@@ -77,8 +85,8 @@ class NextdoorAdsClient:
         self,
         settings: Settings,
         *,
-        timeout_seconds: float = 30.0,
-        max_retries: int = 3,
+        timeout_seconds: float = REQUEST_TIMEOUT_SECONDS,
+        max_retries: int = MAX_RETRIES,
         backoff_base_seconds: float = 0.5,
         rate_limiter: RequestRateLimiter | None = None,
         sleep: Sleep = asyncio.sleep,

@@ -10,6 +10,7 @@ from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError
 
 from nextdoorads_mcp.client import NextdoorAdsAPIError, NextdoorAdsClient
 from nextdoorads_mcp.config import ConfigError, Settings
+from nextdoorads_mcp.constants import ERROR_CODES
 from nextdoorads_mcp.paths import validate_path_arguments
 
 CONFIGURATION_HELP = (
@@ -17,6 +18,64 @@ CONFIGURATION_HELP = (
     "Set NEXTDOOR_ADS_ACCESS_TOKEN. "
     "Run nextdoorads-mcp-setup for instructions, then restart the MCP server."
 )
+
+# Every public failure reads "CODE: what happened. What to do next." with fixed text.
+AUTH_FAILED_MESSAGE = (
+    "AUTH_FAILED: Nextdoor Ads rejected the access token. "
+    "Check NEXTDOOR_ADS_ACCESS_TOKEN with nextdoorads-mcp-setup, then restart the server."
+)
+PERMISSION_DENIED_MESSAGE = (
+    "PERMISSION_DENIED: Nextdoor Ads denied access to this advertiser or operation. "
+    "Check the account permissions and API approval behind this token."
+)
+NOT_FOUND_MESSAGE = (
+    "NOT_FOUND: Nextdoor Ads found no record for that ID. "
+    "Check the ID and whether this login can see the advertiser."
+)
+REQUEST_REJECTED_MESSAGE = (
+    "VALIDATION_ERROR: Nextdoor Ads rejected the request or returned an unreadable response. "
+    "Check the inputs and the account's API configuration."
+)
+INVALID_INPUT_MESSAGE = (
+    "VALIDATION_ERROR: Invalid tool input or response. "
+    "Check the tool schema and the supplied values."
+)
+RATE_LIMITED_MESSAGE = (
+    "RATE_LIMITED: Nextdoor Ads rate limit reached after automatic retries. "
+    "Wait a minute before retrying, and check whether any write completed first."
+)
+UPSTREAM_MESSAGE = (
+    "UPSTREAM_ERROR: Nextdoor Ads service error after automatic retries. "
+    "Check whether any write completed before retrying."
+)
+CONNECTION_MESSAGE = (
+    "UPSTREAM_ERROR: Connection to Nextdoor Ads failed, so the outcome is unknown. "
+    "Check connectivity and whether any write completed before retrying."
+)
+UNREADABLE_MESSAGE = (
+    "UPSTREAM_ERROR: The operation could not be completed. "
+    "Check configuration and service availability, then check whether any write completed "
+    "before retrying."
+)
+TIMEOUT_MESSAGE = (
+    "TIMEOUT: The request to Nextdoor Ads timed out, so the outcome is unknown. "
+    "Check whether any write completed before retrying."
+)
+UNSUPPORTED_MESSAGE = (
+    "UNSUPPORTED: Nextdoor Ads does not support this operation for this account or endpoint. "
+    "Check the account's API approval and whether the tool is marked experimental."
+)
+UNKNOWN_TOOL_MESSAGE = (
+    "UNSUPPORTED: This server has no tool by that name. "
+    "Check the registered tool names and retry with one of them."
+)
+CONFIRM_TYPE_MESSAGE = (
+    "VALIDATION_ERROR: confirm must be the JSON boolean true or false. "
+    "Omit confirm to preview the write, then send confirm=true only after the user approves."
+)
+
+_TIMEOUT_STATUSES = frozenset({408, 504})
+_UNSUPPORTED_STATUSES = frozenset({405, 501})
 
 
 class LazyClient:
@@ -44,46 +103,71 @@ class LazyClient:
             self._client = None
 
 
+def validation_error(problem: str, next_step: str) -> ToolError:
+    """Build a VALIDATION_ERROR from fixed, caller-authored sentences."""
+    return ToolError(f"VALIDATION_ERROR: {problem} {next_step}")
+
+
+def is_coded(message: str) -> bool:
+    """Report whether a message already starts with a published error code."""
+    return message.partition(": ")[0] in ERROR_CODES
+
+
+def _status_message(status: object) -> str:
+    if status == 401:
+        return AUTH_FAILED_MESSAGE
+    if status == 403:
+        return PERMISSION_DENIED_MESSAGE
+    if status == 404:
+        return NOT_FOUND_MESSAGE
+    if status == 429:
+        return RATE_LIMITED_MESSAGE
+    if status in _TIMEOUT_STATUSES:
+        return TIMEOUT_MESSAGE
+    if status in _UNSUPPORTED_STATUSES:
+        return UNSUPPORTED_MESSAGE
+    if isinstance(status, int) and 500 <= status <= 599:
+        return UPSTREAM_MESSAGE
+    return REQUEST_REJECTED_MESSAGE
+
+
 def safe_error(exc: Exception) -> ToolError:
     """Map error types/status codes; never interpolate exception or vendor text."""
     if isinstance(exc, ConfigError):
-        return ToolError(CONFIGURATION_HELP)
+        return ToolError(f"AUTH_FAILED: {CONFIGURATION_HELP}")
     if isinstance(exc, NextdoorAdsAPIError):
-        status = exc.status_code
-        if status == 401:
-            message = "Authentication failed. Check credentials with nextdoorads-mcp-setup."
-        elif status == 403:
-            message = "Access denied. Check account permissions and API scopes for this operation."
-        elif status == 404:
-            message = "Resource not found. Check the record ID and account access."
-        elif status == 429:
-            message = "Rate limit reached. Wait before retrying; check any write result first."
-        elif isinstance(status, int) and 500 <= status <= 599:
-            message = "Service unavailable. Check whether any write completed before retrying."
-        else:
-            message = "Request rejected or response invalid. Check inputs and API configuration."
-        return ToolError(message)
+        return ToolError(_status_message(exc.status_code))
+    if isinstance(exc, httpx.TimeoutException):
+        return ToolError(TIMEOUT_MESSAGE)
     if isinstance(exc, httpx.RequestError):
-        return ToolError(
-            "Connection failed; the operation outcome may be unknown. "
-            "Check connectivity and whether any write completed before retrying."
-        )
+        return ToolError(CONNECTION_MESSAGE)
     if type(exc) is ToolError:
-        return exc
+        message = str(exc)
+        if is_coded(message):
+            return exc
+        if message.startswith("Unknown tool"):
+            return ToolError(UNKNOWN_TOOL_MESSAGE)
+        return ToolError(UNREADABLE_MESSAGE)
     if isinstance(exc, ValueError):
-        return ToolError(
-            "Invalid tool input or response. Check the tool schema and supplied values."
-        )
-    return ToolError(
-        "The operation could not be completed. Check configuration and service availability; "
-        "check whether any write completed before retrying."
-    )
+        return ToolError(INVALID_INPUT_MESSAGE)
+    return ToolError(UNREADABLE_MESSAGE)
+
+
+def validate_confirm_argument(arguments: dict[str, Any]) -> None:
+    """Reject a non-boolean confirm before the SDK can coerce it into approval.
+
+    The SDK validates in lax mode, where "true", "yes" and 1 all become True. This runs
+    first, on the raw arguments of every tool call, so no write can be approved that way.
+    """
+    if "confirm" in arguments and type(arguments["confirm"]) is not bool:
+        raise ToolError(CONFIRM_TYPE_MESSAGE)
 
 
 class SafeMCPServer(MCPServer):
     """Translate failures before the SDK logs or returns their private details."""
 
     async def call_tool(self, name: str, arguments: dict[str, Any], context: Any = None) -> Any:
+        validate_confirm_argument(arguments)
         validate_path_arguments(name, arguments)
         try:
             return await super().call_tool(name, arguments, context)
