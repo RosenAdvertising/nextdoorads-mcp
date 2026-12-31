@@ -319,5 +319,5 @@ MIT. See [LICENSE](LICENSE).
 
 ---
 
-Built and maintained by [Rosen Advertising](https://rosenadvertising.com/?utm_source=github&utm_medium=readme-footer&utm_campaign=nextdoorads-mcp).<br>
-Don't want to install and run this yourself? [DataLink](https://rosenadvertising.com/datalink/?utm_source=github&utm_medium=readme-footer&utm_campaign=nextdoorads-mcp) hosts it for you.
+Built and maintained by [Rosen Advertising](https://rosenadvertising.com/).<br>
+Ask about hosting with [DataLink](https://rosenadvertising.com/datalink/?utm_source=github&utm_medium=readme-footer&utm_campaign=nextdoorads-mcp).

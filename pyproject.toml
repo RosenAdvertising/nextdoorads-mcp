@@ -1,6 +1,6 @@
 [project]
 name = "nextdoorads-mcp"
-version = "0.1.0"
+version = "0.2.0"
 description = "MCP server for Nextdoor Ads: campaigns, ad groups, creatives and reports."
 readme = "README.md"
 requires-python = ">=3.10"
